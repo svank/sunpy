@@ -75,10 +75,14 @@ __all__ = ['transform_with_sun_center',
 # Otherwise, enabling an option on one thread can affect the calculations on another thread
 # Furthermore, context exits may restore a state that was supposed to have ended
 
+
 # Boolean flag for whether to ignore the motion of the center of the Sun in inertial space
 _ignore_sun_motion = ContextVar('_ignore_sun_motion', default=False)
 # If not None, the name of the differential-rotation model to use for any obstime change
 _autoapply_diffrot = ContextVar('_autoapply_diffrot', default=None)
+
+_check_obs_details = ContextVar('_check_obs_details', default=True)
+
 
 
 @sunpycontextmanager
@@ -220,6 +224,48 @@ def propagate_with_solar_surface(rotation_model='howard'):
                 log.debug("Disabling automatic solar differential rotation "
                           "for any changes in obstime")
             _autoapply_diffrot.reset(token)
+
+
+@sunpycontextmanager
+def ignore_obs_details():
+    """
+    Context manager for coordinate transformations to ignore differing observer details in Helioprojective frames.
+
+    Helioprojective frames are defined relative to an observer's location. Normally, to transform between two
+    Helioprojective frames with differing observer locations, the coordinates must be fully-realized 3D coordinates.
+    If they are only 2D (i.e., the latitude and longitude are set, but not the radial distance, meaning the
+    coordinates are only directions or lines of sight from the observer and not specific 3D points),
+    those coordinates cannot be transformed between frames, as a single line of sight from one observer location
+    doesn't map to a single line of sight from a different observer location. One way to account for this is to
+    assume the line of sight terminates at some reference distance (e.g., on the disk of the Sun, or on a Screen),
+    so that the coordinate can be made 3D. However, in other situations, it may be desirable to ignore these
+    distinctions and assume that a latitude-longitude pair in one frame maps exactly to the same latitude and
+    longitude in the other frame, despite the differing observer locations. One example is if one has a series of
+    images all centered on the center of the solar disk, but with different orientations or roll angles, all taken by
+    an orbiting satellite whose location changed from image to image. If one wants to simply rotate these images into
+    a common north-up frame, without any other warping of the images driven by the changing observer location,
+    this context manager is appropriate.
+
+    Under this context manager, transformations involving helioprojective frames will ignore the observer location
+    and observation time, and will assume that all helioprojective frames are equivalent. This matches the behavior
+    when transforming between helioprojective frames that don't have set values for the observer location or time.
+
+    Due to the implementation approach, this context manager modifies
+    transformations between only these two coordinate frames:
+    `~sunpy.coordinates.frames.Helioprojective`, and
+    `~sunpy.coordinates.frames.HelioprojectiveRadial`.
+    """
+    try:
+        old_check_obs_details = _check_obs_details.get() # nominally True
+
+        if old_check_obs_details:
+            log.debug("Ignoring observer and obstime for Helioprojective frames")
+        token = _check_obs_details.set(False)
+        yield
+    finally:
+        if old_check_obs_details:
+            log.debug("Stop ignoring observer and obstime for Helioprojective frames")
+        _check_obs_details.reset(token)
 
 
 # Global counter to keep track of the layer of transformation
@@ -571,8 +617,9 @@ def hpc_to_hpc(from_coo, to_frame):
     This converts from HPC to HPC, with different observer location parameters.
     It does this by transforming through HGS.
     """
-    if _observers_are_equal(from_coo.observer, to_frame.observer) and \
-       _times_are_equal(from_coo.obstime, to_frame.obstime):
+    if (not _check_obs_details.get()
+            or _observers_are_equal(from_coo.observer, to_frame.observer)
+            and _times_are_equal(from_coo.obstime, to_frame.obstime)):
         return to_frame.realize_frame(from_coo.data)
 
     _check_observer_defined(from_coo)
@@ -604,15 +651,18 @@ def hpc_to_hpr(hpc_coord, hpr_frame):
     """
     Convert from Helioprojective Cartesian to Helioprojective Radial.
     """
-    _check_observer_defined(hpc_coord)
-    _check_observer_defined(hpr_frame)
+    if _check_obs_details.get():
+        _check_observer_defined(hpc_coord)
+        _check_observer_defined(hpr_frame)
 
-    # Transform the HPR observer (in HGS) to the HPR obstime in case it's different
-    observer = _transform_obstime(hpr_frame.observer, hpr_frame.obstime)
+        # Transform the HPR observer (in HGS) to the HPR obstime in case it's different
+        observer = _transform_obstime(hpr_frame.observer, hpr_frame.obstime)
 
-    # Loopback transform HPC coord to obstime and observer of HPR frame
-    int_frame = Helioprojective(obstime=observer.obstime, observer=observer)
-    int_coord = hpc_coord.transform_to(int_frame)
+        # Loopback transform HPC coord to obstime and observer of HPR frame
+        int_frame = Helioprojective(obstime=observer.obstime, observer=observer)
+        int_coord = hpc_coord.transform_to(int_frame)
+    else:
+        int_coord = hpc_coord
 
     # Permute/swap axes from HPC to HPR equivalent Cartesian
     newrepr = int_coord.cartesian.transform(_matrix_hpc_to_hpr())
@@ -627,17 +677,21 @@ def hpr_to_hpc(hpr_coord, hpc_frame):
     """
     Convert from Helioprojective Radial to Helioprojective Cartesian.
     """
-    _check_observer_defined(hpr_coord)
-    _check_observer_defined(hpc_frame)
+    if _check_obs_details.get():
+        _check_observer_defined(hpr_coord)
+        _check_observer_defined(hpc_frame)
+
+        # Transform the HPR observer (in HGS) to the HPR obstime in case it's different
+        observer = _transform_obstime(hpr_coord.observer, hpr_coord.obstime)
+        obstime = observer.obstime
+    else:
+        observer, obstime = None, None
 
     # Permute/swap axes from HPR to HPC equivalent Cartesian
     newrepr = hpr_coord.cartesian.transform(matrix_transpose(_matrix_hpc_to_hpr()))
 
-    # Transform the HPR observer (in HGS) to the HPR obstime in case it's different
-    observer = _transform_obstime(hpr_coord.observer, hpr_coord.obstime)
-
     # Complete the conversion of HPR to HPC at the obstime and observer of the HPR coord
-    int_coord = Helioprojective(newrepr, obstime=observer.obstime, observer=observer)
+    int_coord = Helioprojective(newrepr, obstime=obstime, observer=observer)
 
     # Loopback transform HPC as needed
     return int_coord.transform_to(hpc_frame)
